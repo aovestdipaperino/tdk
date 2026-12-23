@@ -85,6 +85,9 @@ impl Pipeline {
         // `<function=` is re-read as Flint instead of failing as a malformed
         // Qwen call.
         stream.set_flint_sniffing(true);
+        // Mistral / NemoChonk spells its opener `[TOOL_CALLS]`, which a Qwen
+        // renderer leaves as literal text unless opted in.
+        stream.set_mistral_opener(true);
         Self {
             stream,
             asm: AnsiLineAssembler::new(),
@@ -164,30 +167,8 @@ mod tests {
         assert!(txt.contains("answer"));
     }
 
-    /// The real DSML shape, taken verbatim from the template `sysprompt.rs`
-    /// teaches the model (`TOOLS_PROMPT_INTRO`): `<｜DSML｜tool_calls>` /
-    /// `<｜DSML｜invoke name="...">` / `<｜DSML｜parameter ...>`.
-    const REAL_DSML_READ: &str = "<｜DSML｜tool_calls>\n\
-        <｜DSML｜invoke name=\"read\">\n\
-        <｜DSML｜parameter name=\"path\" string=\"true\">src/main.rs</｜DSML｜parameter>\n\
-        </｜DSML｜invoke>\n\
-        </｜DSML｜tool_calls>\n";
-
-    /// The `DeepSeek` V4.1 Flash spelling of the same stanza: the tags carry a
-    /// leading space and the outer tag is ` calls` rather than `tool_calls`.
-    /// The console is handed bytes off a socket with no model name attached,
-    /// so it cannot be told which dialect a session speaks — `trace_stream`
-    /// matches both openers and reads the stanza in whichever one opened it.
-    const REAL_DSML41_READ: &str = "<\u{ff5c}DSML\u{ff5c} calls>\n\
-        <\u{ff5c}DSML\u{ff5c} invoke name=\"read\">\n\
-        <\u{ff5c}DSML\u{ff5c} parameter name=\"path\" string=\"true\">src/main.rs</\u{ff5c}DSML\u{ff5c} parameter>\n\
-        </\u{ff5c}DSML\u{ff5c} invoke>\n\
-        </\u{ff5c}DSML\u{ff5c} calls>\n";
-
-    /// Qwen3.8's dialect, which is not DSML-shaped at all: one `<tool_call>`
-    /// opener, `<function=…>` for the tool and `<parameter=…>` for each
-    /// argument. Same rule as the two DSML dialects — the console is handed
-    /// bytes with no model name, so the opener is what names the dialect.
+    /// Qwen's dialect: one `<tool_call>` opener, `<function=…>` for the tool
+    /// and `<parameter=…>` for each argument.
     const REAL_QWEN_READ: &str = "<tool_call>\n\
         <function=read>\n\
         <parameter=path>\n\
@@ -207,6 +188,47 @@ mod tests {
     /// so the stanza is sniffed after it. Needs trace-stream ≥ 0.1.9.
     const REAL_FLINT_BASH: &str = "<tool_call>bash<arg_key>command</arg_key>\
         <arg_value>pwd && ls src/main.rs</arg_value></tool_call>";
+
+    /// Mistral / `NemoChonk`'s dialect: `[TOOL_CALLS]NAME[ARGS]{json}`.
+    /// Adopted at `[TOOL_CALLS]` once `set_mistral_opener(true)` is set.
+    /// Needs trace-stream ≥ 0.2.0.
+    const REAL_MISTRAL_READ: &str =
+        r#"[TOOL_CALLS]read[ARGS]{"path": "src/main.rs", "max_lines": 20}"#;
+
+    #[test]
+    fn a_mistral_tool_call_becomes_a_banner_not_raw_markup() {
+        let mut p = Pipeline::new(opts());
+        let mut v = StreamView::new(Rect::new(0, 0, 80, 24));
+        p.feed(b"<think>plan</think>", &mut v);
+        p.feed(REAL_MISTRAL_READ.as_bytes(), &mut v);
+        p.finish(&mut v);
+        let txt = v.plain_text();
+        assert!(
+            !txt.contains("[TOOL_CALLS]") && !txt.contains("[ARGS]"),
+            "raw Mistral markup must never reach the screen: {txt:?}"
+        );
+        assert!(txt.contains("read"), "banner should name the tool: {txt:?}");
+        assert!(
+            txt.contains("src/main.rs"),
+            "banner should name the path: {txt:?}"
+        );
+    }
+
+    #[test]
+    fn a_mistral_call_split_byte_by_byte_still_banners() {
+        let mut p = Pipeline::new(opts());
+        let mut v = StreamView::new(Rect::new(0, 0, 80, 24));
+        for b in REAL_MISTRAL_READ.as_bytes() {
+            p.feed(std::slice::from_ref(b), &mut v);
+        }
+        p.finish(&mut v);
+        let txt = v.plain_text();
+        assert!(
+            !txt.contains("[TOOL_CALLS]") && !txt.contains("[ARGS]"),
+            "raw Mistral markup reached the screen: {txt:?}"
+        );
+        assert!(txt.contains("src/main.rs"), "{txt:?}");
+    }
 
     #[test]
     fn a_flint_tool_call_becomes_a_banner_not_raw_markup() {
@@ -296,17 +318,19 @@ mod tests {
         assert!(txt.contains("src/main.rs"), "{txt:?}");
     }
 
-    /// One connection is one `Pipeline`, so all three opener families must
-    /// be able to follow each other in a single window.
+    /// One connection is one `Pipeline`, so every supported dialect must be
+    /// able to follow each other in a single window.
     #[test]
-    fn gemma_dsml_and_qwen_render_in_one_session() {
+    fn gemma_mistral_flint_and_qwen_render_in_one_session() {
         let mut p = Pipeline::new(opts());
         let mut v = StreamView::new(Rect::new(0, 0, 80, 24));
         p.feed(b"<think>plan</think>", &mut v);
         p.feed(REAL_GEMMA_READ.as_bytes(), &mut v);
         p.feed(b"\nbetween\n", &mut v);
-        p.feed(REAL_DSML_READ.as_bytes(), &mut v);
-        p.feed(b"between\n", &mut v);
+        p.feed(REAL_MISTRAL_READ.as_bytes(), &mut v);
+        p.feed(b"\nbetween\n", &mut v);
+        p.feed(REAL_FLINT_BASH.as_bytes(), &mut v);
+        p.feed(b"\nbetween\n", &mut v);
         p.feed(REAL_QWEN_READ.as_bytes(), &mut v);
         p.finish(&mut v);
         let txt = v.plain_text();
@@ -315,8 +339,12 @@ mod tests {
             "raw Gemma markup reached the screen: {txt:?}"
         );
         assert!(
-            !txt.contains("DSML"),
-            "raw DSML reached the screen: {txt:?}"
+            !txt.contains("[TOOL_CALLS]") && !txt.contains("[ARGS]"),
+            "raw Mistral markup reached the screen: {txt:?}"
+        );
+        assert!(
+            !txt.contains("<arg_key>"),
+            "raw Flint markup reached the screen: {txt:?}"
         );
         assert!(
             !txt.contains("<function="),
@@ -324,7 +352,7 @@ mod tests {
         );
         assert_eq!(
             txt.matches("src/main.rs").count(),
-            3,
+            4,
             "every stanza should render a banner: {txt:?}"
         );
     }
@@ -382,88 +410,7 @@ mod tests {
         assert!(!txt.contains("values.</think>"), "{txt:?}");
     }
 
-    /// One connection is one `Pipeline`, and a session outlives a stanza, so
-    /// a DSML stanza and a Qwen one must be able to share a window.
-    #[test]
-    fn dsml_and_qwen_render_in_one_session() {
-        let mut p = Pipeline::new(opts());
-        let mut v = StreamView::new(Rect::new(0, 0, 80, 24));
-        p.feed(REAL_DSML_READ.as_bytes(), &mut v);
-        p.feed(b"between\n", &mut v);
-        p.feed(REAL_QWEN_READ.as_bytes(), &mut v);
-        p.finish(&mut v);
-        let txt = v.plain_text();
-        assert!(
-            !txt.contains("DSML"),
-            "raw DSML reached the screen: {txt:?}"
-        );
-        assert!(
-            !txt.contains("<function="),
-            "raw Qwen markup reached the screen: {txt:?}"
-        );
-        assert_eq!(
-            txt.matches("src/main.rs").count(),
-            2,
-            "both stanzas should render a banner: {txt:?}"
-        );
-    }
-
-    #[test]
-    fn a_v41_dsml_tool_call_becomes_a_banner_not_raw_markup() {
-        let mut p = Pipeline::new(opts());
-        let mut v = StreamView::new(Rect::new(0, 0, 80, 24));
-        p.feed(REAL_DSML41_READ.as_bytes(), &mut v);
-        let txt = v.plain_text();
-        assert!(
-            !txt.contains("DSML"),
-            "raw DSML must never reach the screen: {txt:?}"
-        );
-        assert!(txt.contains("read"), "banner should name the tool: {txt:?}");
-        assert!(
-            txt.contains("src/main.rs"),
-            "banner should name the path: {txt:?}"
-        );
-    }
-
-    /// One connection is one `Pipeline`, and a session outlives a stanza, so
-    /// the two dialects must be able to follow each other in a single window.
-    #[test]
-    fn both_dsml_dialects_render_in_one_session() {
-        let mut p = Pipeline::new(opts());
-        let mut v = StreamView::new(Rect::new(0, 0, 80, 24));
-        p.feed(REAL_DSML41_READ.as_bytes(), &mut v);
-        p.feed(b"between\n", &mut v);
-        p.feed(REAL_DSML_READ.as_bytes(), &mut v);
-        p.finish(&mut v);
-        let txt = v.plain_text();
-        assert!(
-            !txt.contains("DSML"),
-            "raw DSML reached the screen: {txt:?}"
-        );
-        assert_eq!(
-            txt.matches("src/main.rs").count(),
-            2,
-            "both stanzas should render a banner: {txt:?}"
-        );
-    }
-
-    #[test]
-    fn a_dsml_tool_call_becomes_a_banner_not_raw_markup() {
-        let mut p = Pipeline::new(opts());
-        let mut v = StreamView::new(Rect::new(0, 0, 80, 24));
-        p.feed(REAL_DSML_READ.as_bytes(), &mut v);
-        let txt = v.plain_text();
-        assert!(
-            !txt.contains("DSML"),
-            "raw DSML must never reach the screen: {txt:?}"
-        );
-        assert!(
-            txt.contains("src/main.rs"),
-            "banner should name the path: {txt:?}"
-        );
-    }
-
-    /// Invented, non-DSML markup (a bare `<read>` opening a line) must never
+    /// Invented, non-dialect markup (a bare `<read>` opening a line) must never
     /// be silently dispatched as a real tool call — `trace_stream`'s
     /// `PseudoToolDetector` catches it and reports it as an error instead.
     #[test]
@@ -522,16 +469,16 @@ mod tests {
 
     /// A console window lives for a whole session, so its renderer outlives
     /// any one generation pass. trace-stream used to freeze all output after a
-    /// DSML error, which is right for a per-pass renderer and fatal here: the
-    /// window went dead at the first bad stanza and showed nothing for the
+    /// tool-call error, which is right for a per-pass renderer and fatal here:
+    /// the window went dead at the first bad stanza and showed nothing for the
     /// rest of the session, while plank itself recovered and carried on.
     /// Fixed in trace-stream 0.1.2, where freezing became opt-in and this
     /// pipeline (correctly) does not opt in.
     #[test]
-    fn a_dsml_error_does_not_kill_the_window_for_the_rest_of_the_session() {
+    fn a_tool_call_error_does_not_kill_the_window_for_the_rest_of_the_session() {
         let mut p = Pipeline::new(opts());
         let mut v = StreamView::new(Rect::new(0, 0, 80, 24));
-        p.feed("junk \u{ff5c}DSML\u{ff5c} junk".as_bytes(), &mut v);
+        p.feed(b"[TOOL_CALLS]bad name[ARGS]{}\n", &mut v);
         // A later pass over the same connection.
         p.feed(b"Here is the corrected answer.", &mut v);
         p.finish(&mut v);

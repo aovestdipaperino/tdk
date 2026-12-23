@@ -4,7 +4,7 @@
 //! The `HELLO` handshake.
 //!
 //! ```text
-//! client -> control 7878 :  HELLO <version> <kind> <name>\n
+//! client -> control 8086 :  HELLO <version> <kind> <name>\n
 //! server ->              :  PORT <n>\n              (or  ERR <reason>\n)
 //! ```
 //!
@@ -12,7 +12,7 @@
 //!
 //! A first line that is not a `HELLO` is not an error: the connection is
 //! treated as a raw anonymous stream defaulting to the `tokens` kind, so
-//! `nc host 7878 < capture.txt` works with no ceremony.
+//! `nc host 8086 < capture.txt` works with no ceremony.
 
 /// Maximum session-name length, in bytes.
 pub const NAME_MAX: usize = 64;

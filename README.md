@@ -36,10 +36,10 @@ Run it:
 tdk
 ```
 
-It listens on **port 7878**. Then stream something at it:
+It listens on **port 8086**. Then stream something at it:
 
 ```sh
-printf 'HELLO 1 tokens build\n' | nc 127.0.0.1 7878     # -> PORT 54312
+printf 'HELLO 1 tokens build\n' | nc 127.0.0.1 8086     # -> PORT 54312
 your-program | nc 127.0.0.1 54312
 ```
 
@@ -47,7 +47,7 @@ Or skip the handshake entirely — anything that is not a handshake is treated a
 a raw token stream and gets its own window:
 
 ```sh
-cat capture.txt | nc 127.0.0.1 7878
+cat capture.txt | nc 127.0.0.1 8086
 ```
 
 ## Sessions
@@ -56,7 +56,7 @@ The handshake exists so a stream can be **named**, **reconnected to**, and told
 apart by **kind**.
 
 ```
-client -> control 7878 :  HELLO <version> <kind> <name>\n
+client -> control 8086 :  HELLO <version> <kind> <name>\n
 server ->              :  PORT <n>\n              (or  ERR <reason>\n)
 client -> data <n>     :  raw bytes, until the socket closes
 ```
@@ -87,7 +87,7 @@ Point a Rust program's [`tracing`](https://crates.io/crates/tracing) output
 straight at a window with the `trace` kind:
 
 ```sh
-printf 'HELLO 1 trace myapp\n' | nc 127.0.0.1 7878     # -> PORT 54312
+printf 'HELLO 1 trace myapp\n' | nc 127.0.0.1 8086     # -> PORT 54312
 ```
 
 then, in `myapp`, write its `tracing-subscriber` JSON records to that port

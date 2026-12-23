@@ -3,7 +3,7 @@
 ## Final grammar
 
 ```
-client -> control 7878 :  HELLO <version> <kind> <name>\n
+client -> control 8086 :  HELLO <version> <kind> <name>\n
 server ->              :  PORT <n>\n              (or  ERR <reason>\n)
 client -> data <n>     :  raw bytes until close
 ```

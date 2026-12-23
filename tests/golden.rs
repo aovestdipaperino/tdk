@@ -9,10 +9,8 @@ use tdk::streamview::StreamView;
 use trace_stream::render::RenderOptions;
 use turbo_vision::core::geometry::Rect;
 
-/// The DSML shape here is taken verbatim from the template `sysprompt.rs`
-/// teaches the model (`TOOLS_PROMPT_INTRO`): `<｜DSML｜tool_calls>` /
-/// `<｜DSML｜invoke name="...">` / `<｜DSML｜parameter ...>`, so this fixture
-/// exercises the real dispatch path rather than invented markup.
+/// A real Qwen tool-call stanza, exercising the dispatch path rather than
+/// invented markup.
 const CAPTURE: &str = "\
 <think>The user wants a guard on the parser.</think>
 Here is the change:
@@ -24,11 +22,13 @@ fn feed(&mut self, b: u8) {
 ```
 
 Applying it now.
-<｜DSML｜tool_calls>
-<｜DSML｜invoke name=\"read\">
-<｜DSML｜parameter name=\"path\" string=\"true\">src/dsml.rs</｜DSML｜parameter>
-</｜DSML｜invoke>
-</｜DSML｜tool_calls>
+<tool_call>
+<function=read>
+<parameter=path>
+src/qwen.rs
+</parameter>
+</function>
+</tool_call>
 ";
 
 /// Renders the grid as `char` plus a hex attribute per cell, one line per row.

@@ -43,7 +43,7 @@ use turbo_vision::views::window::{Window, WindowBuilder};
 const MAX_EVENTS_PER_TICK: usize = 64;
 
 /// The well-known control port clients `HELLO` into.
-const CONTROL_PORT: u16 = 7878;
+const CONTROL_PORT: u16 = 8086;
 
 /// The render options every `Pipeline` is created with. Thinking text and
 /// markdown formatting are always on -- a debug console that can be put
