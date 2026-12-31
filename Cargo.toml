@@ -21,7 +21,9 @@ path = "src/main.rs"
 
 [dependencies]
 trace-stream = "0.2.0"
-turbo-vision = "2.4.2"
+turbo-vision = "4.4.1"
+# Only for the ANSI parser, which left turbo-vision core in 4.0.
+tv-extensions = { version = "0.5", default-features = false, features = ["graphics"] }
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
 unicode-width = "0.2"

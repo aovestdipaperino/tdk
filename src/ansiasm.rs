@@ -1,11 +1,11 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! Stateful line assembly over `turbo_vision`'s stateless ANSI parser.
+//! Stateful line assembly over `tv_extensions`' stateless ANSI parser.
 
-use turbo_vision::core::ansi::AnsiParser;
 use turbo_vision::core::draw::Cell;
 use turbo_vision::core::palette::{Attr, Style, TvColor};
+use tv_extensions::graphics::ansi::AnsiParser;
 
 /// `\r\x1b[0K` — cursor to column 0, erase to end of line. `trace_stream`
 /// emits exactly this byte sequence when it repaints a fenced code block's

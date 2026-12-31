@@ -105,8 +105,8 @@ Each JSON record becomes one line, colored by level:
 ```
 
 the time-of-day in gray, the level in its own color (`ERROR` red, `WARN`
-yellow, `INFO` white, `DEBUG` light gray, `TRACE` dark gray), the target in
-cyan, the message in the default color, and any other structured fields
+orange, `INFO` black, `DEBUG` dark gray, `TRACE` light gray), the target in
+teal, the message in the default color, and any other structured fields
 dimmed as `key=value` pairs after it. A line that isn't valid JSON — a stray
 panic message, a `println!` that snuck onto the same socket — is shown
 verbatim rather than dropped.
