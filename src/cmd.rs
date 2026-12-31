@@ -3,8 +3,8 @@
 
 //! Application command ids.
 //!
-//! Turbo Vision reserves the low range for built-ins (`CM_QUIT`, `CM_CLOSE`,
-//! `CM_TILE`, ...). These start at 1000 to stay clear of them.
+//! Turbo Vision reserves everything below 200 (`CM_USER`) for built-ins
+//! (`CM_QUIT`, `CM_CLOSE`, `CM_TILE`, ...). These start at 1000, well clear.
 
 use turbo_vision::core::command::CommandId;
 
@@ -43,7 +43,10 @@ pub const CM_AUTO_TILE: CommandId = 1009;
 ///
 /// Not Turbo Vision's `CM_NEXT`: the desktop implements that by sending the
 /// top window to z-index 1, which is *under* the [`crate::logo::Logo`] view
-/// that sits there, so the window would vanish behind the wallpaper. This id
+/// that sits there, so the window would vanish behind the wallpaper. The
+/// library also binds F6 and Shift+F6 to `CM_NEXT` / `CM_PREV` when nothing
+/// else takes the key, so `Console::sync_command_state` keeps both disabled.
+/// This id
 /// is handled by `Console::handle_command` with `Desktop::bring_to_front`,
 /// cycling the tracked windows in creation order.
 pub const CM_NEXT_WINDOW: CommandId = 1010;

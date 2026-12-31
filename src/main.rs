@@ -13,22 +13,26 @@ use tdk::cmd;
 use tdk::logo::Logo;
 use tdk::proto::{PROTOCOL_VERSION, StreamKind};
 use tdk::registry::{Server, ServerEvent, SessionId};
-use tdk::session::{Sessions, SharedStreamView, format_title};
+use tdk::session::{Sessions, SharedStreamView, SharedView, format_title};
 use tdk::streamview::StreamView;
 use trace_stream::render::RenderOptions;
 use turbo_vision::app::Application;
-use turbo_vision::core::command::{CM_NO, CM_QUIT, CM_TOGGLE_BLOCK_MODE, CM_YES, CM_ZOOM};
-use turbo_vision::core::event::{Event, EventType, KB_ALT_X, KB_F5, KB_F6, KB_F8, KB_F10};
-use turbo_vision::core::geometry::Rect;
-use turbo_vision::core::menu_data::{Menu, MenuItem};
-use turbo_vision::core::state::{SF_CLOSED, SF_SHADOW};
+use turbo_vision::core::command::{
+    CM_NEXT, CM_NO, CM_PREV, CM_QUIT, CM_TOGGLE_BLOCK_MODE, CM_YES, CM_ZOOM, CommandId,
+};
+use turbo_vision::core::event::{Event, EventType, KB_ALT_X, KB_F5, KB_F6, KB_F8, KB_F10, KeyCode};
+use turbo_vision::core::geometry::{Point, Rect};
+use turbo_vision::core::menu_data::{Menu, MenuItem, MenuItemBuilder};
+use turbo_vision::core::state::State;
+use turbo_vision::core::status_data::{StatusItem, StatusItemBuilder};
 use turbo_vision::views::button::Button;
 use turbo_vision::views::dialog::Dialog;
 use turbo_vision::views::file_dialog::FileDialog;
+use turbo_vision::views::group::GroupLike;
 use turbo_vision::views::menu_bar::{MenuBar, SubMenu};
 use turbo_vision::views::msgbox;
 use turbo_vision::views::static_text::StaticText;
-use turbo_vision::views::status_line::{StatusItem, StatusLine};
+use turbo_vision::views::status_line::StatusLine;
 use turbo_vision::views::view::{View, ViewId};
 use turbo_vision::views::window::{Window, WindowBuilder};
 
@@ -168,12 +172,8 @@ fn main() -> turbo_vision::core::error::Result<()> {
     app.set_menu_bar(build_menu_bar(width));
     app.set_status_line(build_status_line(width, height, 0));
     let desk = app.desktop.bounds();
-    app.desktop.add(Box::new(Logo::new(Rect::new(
-        0,
-        0,
-        desk.width(),
-        desk.height(),
-    ))));
+    app.desktop
+        .add(Logo::new(Rect::new(0, 0, desk.width(), desk.height())));
 
     let mut server = match Server::bind(CONTROL_PORT) {
         Ok(s) => s,
@@ -262,9 +262,13 @@ fn main() -> turbo_vision::core::error::Result<()> {
         // `Application::run()` calls this each iteration; the hand-rolled
         // loop must too, or a moved window's move-tracking state is never
         // cleared and `get_redraw_union()` returns stale data indefinitely.
+        // The desktop repaints in its own space, so its origin goes on the
+        // terminal's stack first, as the library's loop does.
+        app.terminal.push_origin(app.desktop.bounds().a);
         app.desktop.handle_moved_windows(&mut app.terminal);
+        app.terminal.pop_origin();
 
-        if app.desktop.remove_closed_windows() {
+        if !app.desktop.remove_closed_windows().is_empty() {
             console.forget_closed_windows(&app, &mut server);
             // A window leaving changes the tile grid; with Auto-tile on,
             // re-lay the remaining windows at once so the desktop does not
@@ -323,10 +327,10 @@ fn confirm_no_default(app: &mut Application, message: &str) -> u16 {
     let y = (screen_h - height) / 2;
 
     let mut dialog = Dialog::new(Rect::new(x, y, x + width, y + height), "\u{2753} Confirm");
-    dialog.add(Box::new(StaticText::new(
+    dialog.add(StaticText::new(
         Rect::new(3, 1, width - 2, height - 4),
         message,
-    )));
+    ));
     let (yes, yes_w) = YES;
     let (no, no_w) = NO;
     let button_y = height - 4;
@@ -335,18 +339,18 @@ fn confirm_no_default(app: &mut Application, message: &str) -> u16 {
     // No is added first: `Dialog::execute` focuses the first focusable
     // child, and the focused button is the one Enter and Space press. The
     // bounds, not the insertion order, keep Yes drawn on the left.
-    dialog.add(Box::new(Button::new(
+    dialog.add(Button::new(
         Rect::new(no_x, button_y, no_x + no_w, button_y + 2),
         no,
         CM_NO,
         true,
-    )));
-    dialog.add(Box::new(Button::new(
+    ));
+    dialog.add(Button::new(
         Rect::new(yes_x, button_y, yes_x + yes_w, button_y + 2),
         yes,
         CM_YES,
         false,
-    )));
+    ));
     dialog.execute(app)
 }
 
@@ -396,11 +400,7 @@ enum ConsoleIntent {
 }
 
 impl Console {
-    fn handle_command(
-        &mut self,
-        app: &mut Application,
-        command: turbo_vision::core::command::CommandId,
-    ) {
+    fn handle_command(&mut self, app: &mut Application, command: CommandId) {
         let focused_id = app
             .desktop
             .top_view_id()
@@ -487,7 +487,7 @@ impl Console {
 
     /// Window > Cleanup: closes every window whose session no longer has a
     /// client attached, leaving the live ones alone. The windows are only
-    /// flagged `SF_CLOSED` here; the main loop's existing
+    /// flagged `State::CLOSED` here; the main loop's existing
     /// `remove_closed_windows` sweep removes them and
     /// [`Self::forget_closed_windows`] drops the bookkeeping, so this takes
     /// exactly the same path as a user closing each window by hand.
@@ -500,7 +500,7 @@ impl Console {
             .collect();
         for view_id in stale {
             if let Some(view) = app.desktop.child_by_id_mut(view_id) {
-                view.set_state_flag(SF_CLOSED, true);
+                view.set_state_flag(State::CLOSED, true);
             }
         }
     }
@@ -640,6 +640,12 @@ impl Console {
         } else {
             app.disable_command(CM_ZOOM);
         }
+        // Since 4.0 the library binds F6 / Shift+F6 to its own `CM_NEXT` /
+        // `CM_PREV` when nothing else takes the key, and selecting a window
+        // enables both. Either would shuffle a window past the desktop logo
+        // (see `cmd::CM_NEXT_WINDOW`), so they stay off.
+        app.disable_command(CM_NEXT);
+        app.disable_command(CM_PREV);
         if self.has_stale_windows() {
             app.enable_command(cmd::CM_CLEANUP);
         } else {
@@ -776,8 +782,8 @@ impl Console {
                     .build();
                 apply_session_window_palette(&mut window);
                 drop_window_shadow(&mut window);
-                window.add(Box::new(SharedStreamView(view)));
-                let view_id = app.desktop.add(Box::new(window));
+                add_stream_view(&mut window, view);
+                let view_id = app.desktop.add(window);
                 self.window_ids.insert(view_id, id);
                 self.session_windows.insert(id, view_id);
                 self.window_created.insert(view_id, Instant::now());
@@ -796,12 +802,12 @@ impl Console {
                 }
             }
             ConsoleIntent::CloseWindow { view_id } => {
-                // Mark the window SF_CLOSED so the desktop's normal
+                // Mark the window `State::CLOSED` so the desktop's normal
                 // `remove_closed_windows` sweep (already run each loop
                 // iteration) picks it up, exactly as a user-driven close
                 // does — no separate removal path to keep in sync.
                 if let Some(view) = app.desktop.child_by_id_mut(view_id) {
-                    view.set_state_flag(SF_CLOSED, true);
+                    view.set_state_flag(State::CLOSED, true);
                 }
             }
         }
@@ -909,8 +915,8 @@ impl Console {
             .build();
         apply_session_window_palette(&mut window);
         drop_window_shadow(&mut window);
-        window.add(Box::new(SharedStreamView(view)));
-        let view_id = app.desktop.add(Box::new(window));
+        add_stream_view(&mut window, view);
+        let view_id = app.desktop.add(window);
         self.window_ids.insert(view_id, id);
         self.window_created.insert(view_id, Instant::now());
         if auto_tile_enabled() {
@@ -922,13 +928,8 @@ impl Console {
 /// Bounds for a new stream window: the full tile rect, edge to edge.
 ///
 /// A session window fills the whole desktop, so there is nothing beside it
-/// for a shadow to fall on: the shadow would only eat the last two columns
-/// and the last row, leaving an unpainted black band down the right side of
-/// the desktop. `drop_window_shadow` clears `SF_SHADOW` on every window
-/// built from these bounds, which is also what keeps them here — with a
-/// shadow, `constrain_to_limits` pushes a window placed at the exact
-/// desktop bounds up-and-left to make room for it, hiding its top row
-/// (title bar included) above row 0.
+/// for a shadow to fall on; `drop_window_shadow` clears `State::SHADOW` on
+/// every window built from these bounds.
 fn tile_window_bounds(app: &Application) -> Rect {
     app.get_tile_rect()
 }
@@ -960,37 +961,40 @@ fn divider_loc(lo: i16, hi: i16, num: usize, pos: usize) -> i16 {
     lo + i16::try_from(span * pos / num).expect("tile coordinate fits in i16")
 }
 
-/// Clears `SF_SHADOW`. A window that covers the desktop has nothing to cast
-/// a shadow onto, and keeping the flag would both paint a black band over
-/// the desktop's right and bottom edges and push the window off its own
-/// bounds (see `tile_window_bounds`).
+/// Clears `State::SHADOW`. A window that covers the desktop has nothing to
+/// cast a shadow onto, and a tiled one would only darken its neighbours'
+/// edges. The flag also reserves room for the shadow when a window is moved
+/// or resized, keeping it off the desktop's right and bottom edges.
 fn drop_window_shadow(window: &mut Window) {
     let state = window.state();
-    window.set_state(state & !SF_SHADOW);
+    window.set_state(state & !State::SHADOW);
 }
 
 /// Bounds for a session's `StreamView`, given the *window's* outer bounds.
 ///
-/// `Window::add` places children in the window's interior `Group`, whose
-/// children take bounds relative to the interior (starting at `(0, 0)`) —
-/// `Group::add` converts relative to absolute using the interior's own
-/// origin. The interior itself is the window bounds grown by `(-1, -1)`
-/// (one row/column inset for the frame on every side), so with `Rect::b`
-/// exclusive the interior is exactly two narrower and two shorter than the
-/// outer window. Passing the outer window bounds here (as before) drew the
-/// view over the frame instead of inside it. See
-/// `turbo-vision-4-rust/src/views/log_window.rs` for the same idiom.
+/// `Window::add` places children in the window's interior `Group`, and a
+/// child's bounds are relative to it, starting at `(0, 0)`. The interior is
+/// the window inset by one cell of frame on every side, so it is two
+/// narrower and two shorter than the window.
 ///
 /// The width is the interior width *plus one*: the view deliberately
 /// overhangs the frame's right border column, and `StreamView` paints its
-/// scrollbar there. That is where `TEditWindow` puts its vertical scrollbar
-/// (`Rect::new(window_width - 1, 1, window_width, window_height - 2)` as a
-/// frame child drawn over the border), so the text area keeps the full
-/// interior width instead of losing a column to a scrollbar sitting *next*
-/// to the border. `Group::add` does not clip children, and the interior is
-/// drawn after the frame, so the overhang lands on top of the border.
+/// scrollbar there, where `TEditWindow` puts its vertical scrollbar. The text
+/// area so keeps the full interior width instead of losing a column to a
+/// scrollbar sitting *next* to the border. [`add_stream_view`] is what lets
+/// the overhang paint.
 fn session_view_bounds(window_bounds: Rect) -> Rect {
     Rect::new(0, 0, window_bounds.width() - 1, window_bounds.height() - 2)
+}
+
+/// Adds `view`, sized by [`session_view_bounds`], to a window's interior.
+///
+/// A group clips its children to its own extent, which would cut off the
+/// scrollbar column on the frame's right border, so the interior is told to
+/// allow one column of overhang.
+fn add_stream_view(window: &mut Window, view: SharedView) {
+    window.group_mut().set_child_overhang(Point::new(1, 0));
+    window.add(SharedStreamView::new(view));
 }
 
 /// Points a session window's palette at the app palette's "Black Window"
@@ -1013,23 +1017,41 @@ fn apply_session_window_palette(window: &mut Window) {
     window.set_custom_palette(vec![97, 98, 99, 100, 101, 102, 103, 104]);
 }
 
+/// A plain menu item; `key` is its hotkey, or 0 for none.
+fn menu_item(text: &str, command: CommandId, key: KeyCode) -> MenuItem {
+    MenuItemBuilder::new()
+        .text(text)
+        .command(command)
+        .key_code(key)
+        .build()
+}
+
+/// A status-line item; `key` and `command` are 0 for plain text.
+fn status_item(text: &str, key: KeyCode, command: CommandId) -> StatusItem {
+    StatusItemBuilder::new()
+        .text(text)
+        .key_code(key)
+        .command(command)
+        .build()
+}
+
 fn build_menu_bar(width: i16) -> MenuBar {
     let mut menu_bar = MenuBar::new(Rect::new(0, 0, width, 1));
 
     menu_bar.add_submenu(SubMenu::new(
         "~F~ile",
         Menu::from_items(vec![
-            MenuItem::new("~O~pen capture...", cmd::CM_OPEN_CAPTURE, 0, 0),
-            MenuItem::new("~S~ave As...", cmd::CM_SAVE_AS, 0, 0),
+            menu_item("~O~pen capture...", cmd::CM_OPEN_CAPTURE, 0),
+            menu_item("~S~ave As...", cmd::CM_SAVE_AS, 0),
             MenuItem::separator(),
-            MenuItem::new("E~x~it", CM_QUIT, 0, 0),
+            menu_item("E~x~it", CM_QUIT, 0),
         ]),
     ));
     menu_bar.add_submenu(SubMenu::new(
         "~E~dit",
         Menu::from_items(vec![
-            MenuItem::new("~C~opy", cmd::CM_COPY, 0, 0),
-            MenuItem::new("Select ~A~ll", cmd::CM_SELECT_ALL, 0, 0),
+            menu_item("~C~opy", cmd::CM_COPY, 0),
+            menu_item("Select ~A~ll", cmd::CM_SELECT_ALL, 0),
             MenuItem::separator(),
             // A flag item: Turbo Vision owns `CM_TOGGLE_BLOCK_MODE` and the
             // global mode behind it, and re-reads `block_edit_mode` on every
@@ -1042,18 +1064,18 @@ fn build_menu_bar(width: i16) -> MenuBar {
                 turbo_vision::core::state::block_edit_mode,
             ),
             MenuItem::separator(),
-            MenuItem::new("C~l~ear window", cmd::CM_CLEAR_WINDOW, 0, 0),
+            menu_item("C~l~ear window", cmd::CM_CLEAR_WINDOW, 0),
         ]),
     ));
     menu_bar.add_submenu(SubMenu::new(
         "~W~indow",
         Menu::from_items(vec![
-            MenuItem::new("~N~ext", cmd::CM_NEXT_WINDOW, KB_F6, 0),
-            MenuItem::new("~Z~oom", CM_ZOOM, KB_F5, 0),
-            MenuItem::new("~T~ile", cmd::CM_TILE_WINDOWS, 0, 0),
-            MenuItem::new("C~a~scade", cmd::CM_CASCADE_WINDOWS, 0, 0),
+            menu_item("~N~ext", cmd::CM_NEXT_WINDOW, KB_F6),
+            menu_item("~Z~oom", CM_ZOOM, KB_F5),
+            menu_item("~T~ile", cmd::CM_TILE_WINDOWS, 0),
+            menu_item("C~a~scade", cmd::CM_CASCADE_WINDOWS, 0),
             MenuItem::separator(),
-            MenuItem::new("Clean~u~p", cmd::CM_CLEANUP, KB_F8, 0),
+            menu_item("Clean~u~p", cmd::CM_CLEANUP, KB_F8),
             // Flag items, so the tick draws in the menu's dedicated check
             // column — flush against the text, exactly like Edit > Block
             // mode — rather than embedded in the item's text string. The
@@ -1078,12 +1100,12 @@ fn build_status_line(width: i16, height: i16, live: usize) -> StatusLine {
     let mut status_line = StatusLine::new(
         Rect::new(0, height - 1, width, height),
         vec![
-            StatusItem::new("~F5~ Zoom", KB_F5, CM_ZOOM),
-            StatusItem::new("~F6~ Next", KB_F6, cmd::CM_NEXT_WINDOW),
-            StatusItem::new("~F8~ Cleanup", KB_F8, cmd::CM_CLEANUP),
-            StatusItem::new("~F10~ Menu", KB_F10, cmd::CM_OPEN_MENU),
-            StatusItem::new("~Alt-X~ Exit", KB_ALT_X, CM_QUIT),
-            StatusItem::new(&format!("{live} conn"), 0, 0),
+            status_item("~F5~ Zoom", KB_F5, CM_ZOOM),
+            status_item("~F6~ Next", KB_F6, cmd::CM_NEXT_WINDOW),
+            status_item("~F8~ Cleanup", KB_F8, cmd::CM_CLEANUP),
+            status_item("~F10~ Menu", KB_F10, cmd::CM_OPEN_MENU),
+            status_item("~Alt-X~ Exit", KB_ALT_X, CM_QUIT),
+            status_item(&format!("{live} conn"), 0, 0),
         ],
     );
     // Block-edit mode marker at the right end of the status line, so the mode
@@ -1404,13 +1426,9 @@ mod console_decision_tests {
     }
 }
 
-/// Headless regression test for the "window title bars render empty"
-/// finding. `Application::new()` needs a real TTY, so this exercises
-/// `tile_window_bounds` + `WindowBuilder` + `Desktop::add` + `Frame::draw`
-/// directly against a `Terminal` running a `NullBackend`, which is enough
-/// to reproduce and pin the bug: a window placed at the *exact* desktop
-/// bounds gets pushed up by `constrain_to_limits` to make room for its
-/// shadow, hiding the title bar off the top of the screen.
+/// Headless tests that a window covering the whole desktop shows its title
+/// bar. `Application::new()` needs a real TTY, so these drive `Desktop` and
+/// `Frame` directly over a `NullBackend`.
 #[cfg(test)]
 pub mod title_render_tests {
     use std::io;
@@ -1469,8 +1487,8 @@ pub mod title_render_tests {
             .title("demo :61278")
             .build();
         super::drop_window_shadow(&mut window);
-        desktop.add(Box::new(window));
-        desktop.draw(&mut terminal);
+        desktop.add(window);
+        terminal.draw_view(&mut desktop);
 
         let row0: String = terminal.buffer()[0].iter().map(|c| c.ch).collect();
         assert!(row0.contains("demo :61278"), "title not on row 0: {row0:?}");
@@ -1485,13 +1503,12 @@ pub mod title_render_tests {
         );
     }
 
-    /// Without the shadow-shrink, the same window (bounds == full desktop)
-    /// gets constrained up by one row to make room for its shadow, and the
-    /// title bar (row 0 of the frame) scrolls off screen entirely. This
-    /// pins the actual root cause: not `Frame`/`set_title`, but window
-    /// sizing versus the shadow.
+    /// The title stays on screen even with the shadow left on: a window that
+    /// does not fit its limits keeps its top-left corner. Before
+    /// `turbo-vision` 4.0 it was pushed up a row to make room for the shadow,
+    /// which scrolled the title bar off.
     #[test]
-    fn unshrunk_bounds_push_the_title_bar_off_screen() {
+    fn a_shadowed_window_the_size_of_the_desktop_keeps_its_title_on_screen() {
         let mut terminal = Terminal::with_backend(Box::new(NullBackend)).unwrap();
         let mut desktop = Desktop::new(Rect::new(0, 0, 80, 25));
 
@@ -1499,76 +1516,172 @@ pub mod title_render_tests {
             .bounds(desktop.bounds())
             .title("demo :61278")
             .build();
-        desktop.add(Box::new(window));
-        desktop.draw(&mut terminal);
+        desktop.add(window);
+        terminal.draw_view(&mut desktop);
 
         let row0: String = terminal.buffer()[0].iter().map(|c| c.ch).collect();
-        assert!(
-            !row0.contains("demo :61278"),
-            "expected the unshrunk-bounds title to be scrolled off row 0, but found it: {row0:?}"
+        assert!(row0.contains("demo :61278"), "title not on row 0: {row0:?}");
+    }
+
+    /// The view starts at the interior's own origin and overhangs it by the
+    /// one scrollbar column.
+    #[test]
+    fn stream_view_bounds_are_interior_relative() {
+        assert_eq!(
+            super::session_view_bounds(Rect::new(5, 3, 45, 23)),
+            Rect::new(0, 0, 39, 18)
+        );
+    }
+}
+
+/// Session windows on a real `Application` over a [`NullBackend`]: what is
+/// on screen, and what the library's own key bindings do to the desktop.
+///
+/// [`NullBackend`]: title_render_tests::NullBackend
+#[cfg(test)]
+mod session_window_tests {
+    use super::title_render_tests::NullBackend;
+    use super::*;
+    use turbo_vision::core::event::{KB_SHIFT_F6, MB_LEFT_BUTTON};
+    use turbo_vision::terminal::Terminal;
+
+    /// An 80x25 console with menu, status line, logo and one session window
+    /// (id 1) holding 100 numbered lines.
+    fn app_with_session() -> (Application, Console) {
+        let terminal = Terminal::with_backend(Box::new(NullBackend)).unwrap();
+        let mut app = Application::with_terminal(terminal);
+        app.set_menu_bar(build_menu_bar(80));
+        app.set_status_line(build_status_line(80, 25, 0));
+        let desk = app.desktop.extent();
+        app.desktop.add(Logo::new(desk));
+        let mut console = Console::default();
+        open(&mut app, &mut console, 1);
+        for n in 0..100 {
+            console.sessions.feed(1, format!("line {n}\n").as_bytes());
+        }
+        app.draw();
+        (app, console)
+    }
+
+    fn open(app: &mut Application, console: &mut Console, id: SessionId) {
+        console.handle_server_event(
+            app,
+            ServerEvent::Opened {
+                id,
+                name: "demo".into(),
+                port: 4242,
+                kind: StreamKind::Tokens,
+            },
         );
     }
 
-    /// Regression test for the "`StreamView` drawn over the frame" bug:
-    /// `StreamView::new(app.get_tile_rect())` handed the view the window's
-    /// *outer* bounds, so `Group::add` (relative -> absolute) placed it at
-    /// the window's own origin, on top of the frame. A view added to a
-    /// window's interior must be given bounds relative to the interior —
-    /// `(0, 0, w - 1, h - 2)` for a window of width `w`, height `h` — so
-    /// that after `Window::add` its absolute bounds land one row/column
-    /// inside the frame on the left, top and bottom, and exactly on the
-    /// right border column, where the scrollbar is painted (as
-    /// `TEditWindow` does).
-    #[test]
-    fn stream_view_bounds_land_inside_the_frame_not_over_it() {
-        use tdk::streamview::StreamView;
-
-        let window_bounds = Rect::new(0, 0, 40, 20);
-        let view_bounds = super::session_view_bounds(window_bounds);
-        // Interior-relative: must start at the origin, not the window's,
-        // and overhang the interior by the one scrollbar column.
-        assert_eq!(view_bounds, Rect::new(0, 0, 39, 18));
-
-        let mut window = WindowBuilder::new()
-            .bounds(window_bounds)
-            .title("demo")
-            .build();
-        window.add(Box::new(StreamView::new(view_bounds)));
-
-        // After Group::add's relative -> absolute conversion, the child's
-        // absolute bounds must be the window bounds inset by one cell of
-        // frame on every side (Rect::b is exclusive), not the window's
-        // outer bounds.
-        let absolute = window.child_at(0).bounds();
-        assert_eq!(absolute, Rect::new(1, 1, 40, 19));
+    fn column(app: &Application, x: usize) -> String {
+        app.terminal.buffer().iter().map(|row| row[x].ch).collect()
     }
 
-    /// Regression test for the actual pre-fix bug: passing the window's
-    /// *outer* bounds (unshrunk) as the child's relative bounds. `Group::add`
-    /// still offsets the child's top-left by the interior's own origin
-    /// (`(1, 1)` here), so the left/top edge lands correctly by
-    /// coincidence — the bug is that the child's bottom-right is then two
-    /// cells too large in each dimension, so it overlaps the frame's right
-    /// and bottom border instead of stopping at the interior's edge.
-    #[test]
-    fn outer_bounds_overflow_the_interior_by_the_frame_width() {
-        use tdk::streamview::StreamView;
-
-        let window_bounds = Rect::new(0, 0, 40, 20);
-        let mut window = WindowBuilder::new()
-            .bounds(window_bounds)
-            .title("demo")
-            .build();
-        window.add(Box::new(StreamView::new(window_bounds)));
-
-        let absolute = window.child_at(0).bounds();
-        // The interior is (1, 1, 39, 19); the buggy child bounds instead
-        // reach to (41, 21) — two cells past the interior on each side.
-        assert_eq!(absolute, Rect::new(1, 1, 41, 21));
-        assert!(
-            absolute.b.x > 39 && absolute.b.y > 19,
-            "expected the unfixed bounds to overflow the interior (1,1,39,19), got {absolute:?}"
+    fn click(app: &mut Application, x: i16, y: i16) {
+        let mut down = Event::mouse(
+            EventType::MouseDown,
+            Point::new(x, y),
+            MB_LEFT_BUTTON,
+            false,
         );
+        app.handle_event(&mut down);
+        let mut up = Event::mouse(EventType::MouseUp, Point::new(x, y), 0, false);
+        app.handle_event(&mut up);
+    }
+
+    /// A group clips its children to its extent, so without the overhang
+    /// `add_stream_view` asks for, the scrollbar on the border vanishes.
+    #[test]
+    fn the_scrollbar_is_drawn_on_the_frame_border_inside_the_corners() {
+        let (app, _console) = app_with_session();
+        // Menu row, top corner, 21 interior rows, bottom corner, status row.
+        let right: Vec<char> = column(&app, 79).chars().collect();
+        assert_eq!((right[2], right[22]), ('▲', '▼'), "{right:?}");
+        assert!(right[3..22].contains(&'█'), "no thumb: {right:?}");
+        assert!(!"▲▼█░".contains(right[1]), "top corner lost: {right:?}");
+        assert!(!"▲▼█░".contains(right[23]), "bottom corner lost: {right:?}");
+        // Text starts right inside the frame.
+        let row: String = app.terminal.buffer()[2][1..8]
+            .iter()
+            .map(|c| c.ch)
+            .collect();
+        assert!(row.starts_with("line "), "{row:?}");
+    }
+
+    #[test]
+    fn a_click_on_the_border_scrollbar_scrolls() {
+        let (mut app, mut console) = app_with_session();
+        let view = Rc::clone(&console.sessions.get_mut(1).unwrap().view);
+        let top = view.borrow().top();
+        click(&mut app, 79, 2);
+        assert_eq!(view.borrow().top(), top - 1);
+        click(&mut app, 79, 22);
+        assert_eq!(view.borrow().top(), top);
+    }
+
+    /// The library turns an F6 / Shift+F6 nobody took into its `CM_NEXT` /
+    /// `CM_PREV`, which would put the window under the logo or the logo over
+    /// the window.
+    #[test]
+    fn library_window_cycling_keys_never_hide_a_window_behind_the_logo() {
+        let (mut app, mut console) = app_with_session();
+        for windows in 1..=2 {
+            if windows == 2 {
+                open(&mut app, &mut console, 2);
+            }
+            for key in [KB_F6, KB_SHIFT_F6] {
+                console.sync_command_state(&mut app);
+                let mut event = Event::keyboard(key);
+                app.handle_event(&mut event);
+                if event.what == EventType::Command {
+                    console.handle_command(&mut app, event.command);
+                }
+                let top = app.desktop.top_view_id().unwrap();
+                assert!(
+                    console.window_ids.contains_key(&top),
+                    "key {key:#x} with {windows} window(s) left the logo on top"
+                );
+                // The logo stays the bottom-most child, under every window.
+                assert!(
+                    app.desktop.child_at(0).as_any().is::<Logo>(),
+                    "key {key:#x} with {windows} window(s) moved the logo up"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_retitle_reaches_the_window_on_the_desktop() {
+        let (mut app, mut console) = app_with_session();
+        console.handle_server_event(
+            &mut app,
+            ServerEvent::Attached {
+                id: 1,
+                reattached: false,
+            },
+        );
+        app.draw();
+        let title: String = app.terminal.buffer()[1].iter().map(|c| c.ch).collect();
+        assert!(title.contains("demo :4242 (100 lines)"), "{title:?}");
+        assert!(!title.contains("disconnected"), "{title:?}");
+    }
+
+    /// Resizing the desktop must rewrap the scrollback through the shared
+    /// view, and keep its scrollbar on the border.
+    #[test]
+    fn a_window_resize_reaches_the_stream_view() {
+        let (mut app, mut console) = app_with_session();
+        let view_id = console.session_windows[&1];
+        app.desktop
+            .child_by_id_mut(view_id)
+            .unwrap()
+            .set_bounds(Rect::new(0, 0, 40, 12));
+        app.draw();
+        let view = Rc::clone(&console.sessions.get_mut(1).unwrap().view);
+        assert_eq!(view.borrow().bounds(), Rect::new(0, 0, 39, 10));
+        assert!(column(&app, 39).contains('▲'));
     }
 }
 
@@ -1591,7 +1704,6 @@ mod window_overlap_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use tdk::session::SharedStreamView;
     use tdk::streamview::StreamView;
     use turbo_vision::core::draw::Cell;
     use turbo_vision::core::event::Event;
@@ -1599,7 +1711,6 @@ mod window_overlap_tests {
     use turbo_vision::core::palette::{Attr, TvColor};
     use turbo_vision::terminal::{Backend, Terminal};
     use turbo_vision::views::desktop::Desktop;
-    use turbo_vision::views::view::View;
     use turbo_vision::views::window::WindowBuilder;
 
     /// The exact banner glyph plank emits: U+1F6E0 HAMMER AND WRENCH
@@ -1665,6 +1776,7 @@ mod window_overlap_tests {
         let mut chars = text.chars().peekable();
         let mut row = 0usize;
         let mut col = 0usize;
+        let mut last_width = 0usize;
         while let Some(c) = chars.next() {
             if c == '\u{1b}' && chars.peek() == Some(&'[') {
                 chars.next();
@@ -1687,7 +1799,14 @@ mod window_overlap_tests {
                 }
                 continue;
             }
-            let width = c.width().unwrap_or(0);
+            // U+FE0F widens a one-column base character to two (see
+            // `PRESENTATION_SELECTORS` in `streamview.rs`).
+            let width = if c == '\u{FE0F}' {
+                usize::from(last_width == 1)
+            } else {
+                c.width().unwrap_or(0)
+            };
+            last_width = width;
             if row < grid.len() && col < grid[row].len() {
                 grid[row][col] = c;
             }
@@ -1723,10 +1842,10 @@ mod window_overlap_tests {
         view_a
             .borrow_mut()
             .push_line(&line(&format!("{WRENCH} Reading src/dsml.rs 1:500...")));
-        window_a.add(Box::new(SharedStreamView(view_a)));
-        desktop.add(Box::new(window_a));
+        super::add_stream_view(&mut window_a, view_a);
+        desktop.add(window_a);
 
-        desktop.draw(&mut terminal);
+        terminal.draw_view(&mut desktop);
         terminal.flush().unwrap();
         replay_onto_grid(&output.lock().unwrap(), &mut grid);
         output.lock().unwrap().clear();
@@ -1742,10 +1861,10 @@ mod window_overlap_tests {
         ))));
         view_b.borrow_mut().push_line(&line("hi"));
         view_b.borrow_mut().push_line(&line("there"));
-        window_b.add(Box::new(SharedStreamView(view_b)));
-        desktop.add(Box::new(window_b));
+        super::add_stream_view(&mut window_b, view_b);
+        desktop.add(window_b);
 
-        desktop.draw(&mut terminal);
+        terminal.draw_view(&mut desktop);
         terminal.flush().unwrap();
         replay_onto_grid(&output.lock().unwrap(), &mut grid);
 
@@ -1791,7 +1910,7 @@ mod desktop_background_tests {
         let mut terminal = Terminal::with_backend(Box::new(NullBackend)).unwrap();
         let mut desktop = Desktop::new(Rect::new(0, 0, 78, 25));
         desktop.set_bounds(Rect::new(0, 1, 80, 24));
-        desktop.draw(&mut terminal);
+        terminal.draw_view(&mut desktop);
         for y in 1..24usize {
             let row: String = terminal.buffer()[y].iter().map(|c| c.ch).collect();
             assert_eq!(
@@ -1809,7 +1928,7 @@ mod desktop_background_tests {
         // What Application::update_desktop_bounds does once a menu bar and
         // a status line are installed.
         desktop.set_bounds(Rect::new(0, 1, 80, 24));
-        desktop.draw(&mut terminal);
+        terminal.draw_view(&mut desktop);
         for y in 1..24usize {
             let row: String = terminal.buffer()[y].iter().map(|c| c.ch).collect();
             assert_eq!(

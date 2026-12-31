@@ -11,9 +11,9 @@ use turbo_vision::core::event::{
 };
 use turbo_vision::core::geometry::{Point, Rect};
 use turbo_vision::core::palette::{Attr, TvColor};
-use turbo_vision::core::state::{GF_GROW_HI_X, GF_GROW_HI_Y, GrowFlags};
+use turbo_vision::core::state::Grow;
 use turbo_vision::terminal::Terminal;
-use turbo_vision::views::view::{View, write_line_to_terminal};
+use turbo_vision::views::view::{View, ViewCore, write_line_to_terminal};
 
 /// A caret position in the wrapped scrollback: an absolute display-row index
 /// (into `iter_rows()`, so it survives scrolling) and a column, where the
@@ -292,15 +292,16 @@ fn hanging_indent(cells: &[Cell], width: usize) -> Vec<Cell> {
 /// scrolls back and re-arms at the bottom.
 #[derive(Debug)]
 pub struct StreamView {
-    bounds: Rect,
-    /// How this view follows its parent when the terminal is resized.
+    /// Position, state and grow mode.
+    ///
+    /// The grow mode is how this view follows its parent when the terminal is resized.
     ///
     /// `View`'s default is 0, meaning fixed, and a fixed view is skipped by
     /// the desktop's resize cascade: the window frame would resize around a
     /// scrollback still wrapped for the old width. `HI_X | HI_Y` pins the
     /// top-left and moves the bottom-right edge, which is what a view that
     /// fills its window wants.
-    grow_mode: GrowFlags,
+    core: ViewCore,
     /// Completed lines, oldest first. This is the source of truth: the log
     /// text as the producer sent it, one entry per logical line, never
     /// baked with this window's current wrap points. `plain_text()` reads
@@ -342,9 +343,10 @@ pub struct StreamView {
 impl StreamView {
     #[must_use]
     pub fn new(bounds: Rect) -> Self {
+        let mut core = ViewCore::new(bounds);
+        core.grow_mode = Grow::HI_X | Grow::HI_Y;
         Self {
-            bounds,
-            grow_mode: GF_GROW_HI_X | GF_GROW_HI_Y,
+            core,
             lines: Vec::new(),
             partial: None,
             wrapped: Vec::new(),
@@ -361,14 +363,14 @@ impl StreamView {
 
     /// Width of the text area: the view minus the scrollbar column.
     fn width(&self) -> usize {
-        usize::try_from(self.bounds.width())
+        usize::try_from(self.core.bounds.width())
             .unwrap_or(0)
             .saturating_sub(SCROLLBAR_WIDTH)
     }
 
-    /// Screen column of the scrollbar.
+    /// Column of the scrollbar, in this view's own space.
     fn scrollbar_x(&self) -> i16 {
-        self.bounds.b.x - 1
+        self.extent().b.x - 1
     }
 
     pub fn set_max_lines(&mut self, n: usize) {
@@ -436,7 +438,9 @@ impl StreamView {
 
     /// Visible rows, i.e. the view height.
     fn page(&self) -> usize {
-        usize::try_from(self.bounds.height()).unwrap_or(0).max(1)
+        usize::try_from(self.core.bounds.height())
+            .unwrap_or(0)
+            .max(1)
     }
 
     fn max_top(&self) -> usize {
@@ -527,7 +531,7 @@ impl StreamView {
         Some((start, len))
     }
 
-    /// Maps a screen row on the scrollbar track to a `top`, for thumb drags.
+    /// Maps a view row on the scrollbar track to a `top`, for thumb drags.
     fn top_for_track_row(&self, y: i16) -> usize {
         let Some((_, len)) = self.thumb() else {
             return self.top;
@@ -536,7 +540,7 @@ impl StreamView {
         if usable == 0 {
             return self.top;
         }
-        let rel = usize::try_from(y - self.bounds.a.y)
+        let rel = usize::try_from(y)
             .unwrap_or(0)
             .saturating_sub(self.track_start())
             .min(usable);
@@ -544,23 +548,17 @@ impl StreamView {
     }
 
     fn in_scrollbar(&self, pos: Point) -> bool {
-        pos.x == self.scrollbar_x()
-            && pos.y >= self.bounds.a.y
-            && pos.y < self.bounds.b.y
-            && self.bounds.width() > 0
+        pos.x == self.scrollbar_x() && self.in_view(pos)
     }
 
     fn in_view(&self, pos: Point) -> bool {
-        pos.x >= self.bounds.a.x
-            && pos.x < self.bounds.b.x
-            && pos.y >= self.bounds.a.y
-            && pos.y < self.bounds.b.y
+        self.extent().contains(pos)
     }
 
     /// A left click on the scrollbar: arrows step a row, the track pages,
     /// the thumb starts a drag.
     fn scrollbar_click(&mut self, y: i16) {
-        let rel = usize::try_from(y - self.bounds.a.y).unwrap_or(0);
+        let rel = usize::try_from(y).unwrap_or(0);
         let page = self.page();
         if page >= 3 && rel == 0 {
             self.scroll_up(1);
@@ -579,7 +577,7 @@ impl StreamView {
     }
 
     fn draw_scrollbar(&self, terminal: &mut Terminal) {
-        if self.bounds.width() <= 0 {
+        if self.core.bounds.width() <= 0 {
             return;
         }
         let track_attr = Attr::new(TvColor::DarkGray, self.fill.bg);
@@ -605,7 +603,7 @@ impl StreamView {
             };
             let mut buf = DrawBuffer::new(1);
             buf.put_char(0, ch, attr);
-            let y = self.bounds.a.y + i16::try_from(row).unwrap_or(i16::MAX);
+            let y = i16::try_from(row).unwrap_or(i16::MAX);
             write_line_to_terminal(terminal, x, y, &buf);
         }
     }
@@ -722,7 +720,7 @@ impl StreamView {
         self.iter_rows().nth(idx)
     }
 
-    /// Maps a screen position to a caret in the scrollback, or `None` if it
+    /// Maps a position in this view to a caret in the scrollback, or `None` if it
     /// falls outside the view or below the last row.
     ///
     /// In stream mode the column is clamped to the hit row's length, so
@@ -730,8 +728,8 @@ impl StreamView {
     /// the raw column instead: its column band is the same on every row it
     /// spans, including rows too short to reach it.
     fn hit(&self, pos: Point, mode: SelMode) -> Option<SelPos> {
-        let x = usize::try_from(pos.x - self.bounds.a.x).ok()?;
-        let y = usize::try_from(pos.y - self.bounds.a.y).ok()?;
+        let x = usize::try_from(pos.x).ok()?;
+        let y = usize::try_from(pos.y).ok()?;
         if y >= self.page() || x >= self.width() {
             return None;
         }
@@ -819,13 +817,25 @@ impl StreamView {
 }
 
 impl View for StreamView {
-    fn bounds(&self) -> Rect {
-        self.bounds
+    fn core(&self) -> &ViewCore {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut ViewCore {
+        &mut self.core
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
     }
 
     fn set_bounds(&mut self, bounds: Rect) {
-        let width_changed = self.bounds.width() != bounds.width();
-        self.bounds = bounds;
+        let width_changed = self.core.bounds.width() != bounds.width();
+        self.core.bounds = bounds;
         if width_changed {
             self.rewrap();
         }
@@ -837,7 +847,7 @@ impl View for StreamView {
     }
 
     fn draw(&mut self, terminal: &mut Terminal) {
-        if self.bounds.height() <= 0 {
+        if self.core.bounds.height() <= 0 {
             return;
         }
         let width = self.width();
@@ -860,8 +870,8 @@ impl View for StreamView {
                     buf.put_char(i, cell.ch, attr);
                 }
             }
-            let y = self.bounds.a.y + i16::try_from(row).unwrap_or(i16::MAX);
-            write_line_to_terminal(terminal, self.bounds.a.x, y, &buf);
+            let y = i16::try_from(row).unwrap_or(i16::MAX);
+            write_line_to_terminal(terminal, 0, y, &buf);
         }
         self.draw_scrollbar(terminal);
     }
@@ -938,14 +948,6 @@ impl View for StreamView {
             }
             _ => {}
         }
-    }
-
-    fn grow_mode(&self) -> GrowFlags {
-        self.grow_mode
-    }
-
-    fn set_grow_mode(&mut self, grow_mode: GrowFlags) {
-        self.grow_mode = grow_mode;
     }
 
     fn can_focus(&self) -> bool {
@@ -1025,7 +1027,7 @@ mod tests {
         v.push_line(&line("abcd"));
         v.set_selection((0, 1), (0, 3)); // 'b','c'
         let mut terminal = fake_terminal(20, 10);
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
         let a = terminal.read_cell(0, 0).unwrap(); // unselected 'a'
         let b = terminal.read_cell(1, 0).unwrap(); // selected 'b'
         assert_eq!(b.ch, 'b');
@@ -1349,6 +1351,7 @@ gh"
         let mut chars = text.chars().peekable();
         let mut row = 0usize;
         let mut col = 0usize;
+        let mut last_width = 0usize;
         while let Some(c) = chars.next() {
             if c == '\u{1b}' && chars.peek() == Some(&'[') {
                 chars.next(); // consume '['
@@ -1372,7 +1375,14 @@ gh"
                 // An SGR ('m') sequence carries no cursor movement.
                 continue;
             }
-            let width = c.width().unwrap_or(0);
+            // U+FE0F widens a one-column base character to two (see
+            // `PRESENTATION_SELECTORS` in `streamview.rs`).
+            let width = if c == '\u{FE0F}' {
+                usize::from(last_width == 1)
+            } else {
+                c.width().unwrap_or(0)
+            };
+            last_width = width;
             if row < grid.len() && col < grid[row].len() {
                 grid[row][col] = c;
             }
@@ -1473,7 +1483,7 @@ gh"
         v.push_line(&line("short")); // shorter than the 6-wide text area
 
         let mut terminal = fake_terminal(20, 10);
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
 
         // Row 0 (bounds.a.y == 1): "short", padded with the fill space for
         // the remaining column.
@@ -1509,7 +1519,7 @@ gh"
         let mut v = StreamView::new(Rect::new(0, 0, 11, 4));
         v.push_line(&line(&format!("{WRENCH} x")));
         let mut terminal = fake_terminal(20, 10);
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
 
         // Column 0 holds the wrench glyph itself.
         assert_eq!(terminal.read_cell(0, 0).unwrap().ch, '\u{1F6E0}');
@@ -1531,7 +1541,7 @@ gh"
         let mut v = StreamView::new(Rect::new(0, 0, 30, 4));
         v.push_line(&line(&format!("{WRENCH} Reading src/dsml.rs")));
         let mut terminal = fake_terminal(30, 10);
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
 
         let expected = "\u{1F6E0}\u{FE0F} Reading src/dsml.rs";
         for (i, expected_ch) in expected.chars().enumerate() {
@@ -1548,12 +1558,12 @@ gh"
         // First paint a row that fills the whole text width...
         v.push_line(&line("XXXXXXXXXX"));
         let mut terminal = fake_terminal(20, 10);
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
         // ...then a shorter, width-shrinking row should overwrite every
         // column the first row touched, leaving nothing behind.
         v.clear();
         v.push_line(&line(&format!("{WRENCH}hi")));
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
 
         assert_eq!(terminal.read_cell(0, 0).unwrap().ch, '\u{1F6E0}');
         assert_eq!(terminal.read_cell(1, 0).unwrap().ch, '\u{FE0F}');
@@ -1581,7 +1591,7 @@ gh"
         assert_eq!(v.row_count(), 3, "the 6-column line wraps to three rows");
 
         let mut terminal = fake_terminal(20, 10);
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
 
         // Row 0 holds only "ab": the wide character was pushed whole to the
         // next row rather than being split across the boundary.
@@ -1622,7 +1632,7 @@ gh"
         // Lower window: the real banner line at row 0, drawn and flushed.
         let mut lower = StreamView::new(Rect::new(0, 0, 31, 4));
         lower.push_line(&line(&format!("{WRENCH} Reading src/dsml.rs 1:500...")));
-        lower.draw(&mut terminal);
+        terminal.draw_view(&mut lower);
         terminal
             .flush()
             .expect("flush never fails against a fake backend");
@@ -1633,7 +1643,7 @@ gh"
         // on top and must blank every column of row 0 that the lower
         // window's banner occupied.
         let mut upper = StreamView::new(Rect::new(0, 0, 31, 4));
-        upper.draw(&mut terminal);
+        terminal.draw_view(&mut upper);
         terminal
             .flush()
             .expect("flush never fails against a fake backend");
@@ -1667,7 +1677,7 @@ gh"
         // Also verify via the rendered rows that content is complete and in
         // order across them.
         let mut terminal = fake_terminal(20, 20);
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
         let mut rendered = String::new();
         for row in 0..3 {
             for col in 0..10 {
@@ -1688,7 +1698,7 @@ gh"
         // "hello" / "world".
         assert_eq!(v.row_count(), 2);
         let mut terminal = fake_terminal(20, 20);
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
         for (i, expected) in "hello     ".chars().enumerate() {
             assert_eq!(
                 terminal.read_cell(i16::try_from(i).unwrap(), 0).unwrap().ch,
@@ -1729,7 +1739,7 @@ gh"
         v.push_line(&line("  ├─ task ─ alpha beta gamma"));
 
         let mut terminal = fake_terminal(20, 20);
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
         let row = |r: i16| -> String {
             (0..16)
                 .map(|c| terminal.read_cell(c, r).unwrap().ch)
@@ -1753,7 +1763,7 @@ gh"
         v.push_line(&line("alpha beta gamma"));
 
         let mut terminal = fake_terminal(20, 20);
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
         let row = |r: i16| -> String {
             (0..11)
                 .map(|c| terminal.read_cell(c, r).unwrap().ch)
@@ -1903,7 +1913,7 @@ gh"
         let mut v = scrollable_view();
         let x = v.scrollbar_x();
         let mut terminal = fake_terminal(50, 10);
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
         assert_eq!(terminal.read_cell(x, 0).unwrap().ch, '▲');
         assert_eq!(terminal.read_cell(x, 9).unwrap().ch, '▼');
         // At the bottom the thumb is the last track cell.
@@ -1911,7 +1921,7 @@ gh"
         assert_eq!(terminal.read_cell(x, 1).unwrap().ch, '░');
 
         v.scroll_to_top();
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
         assert_eq!(terminal.read_cell(x, 1).unwrap().ch, '█');
         assert_eq!(terminal.read_cell(x, 8).unwrap().ch, '░');
     }
@@ -1922,7 +1932,7 @@ gh"
         v.push_line(&line("one"));
         assert!(v.thumb().is_none());
         let mut terminal = fake_terminal(50, 10);
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
         for y in 1..9 {
             assert_eq!(terminal.read_cell(v.scrollbar_x(), y).unwrap().ch, '░');
         }
@@ -1933,7 +1943,7 @@ gh"
         let mut v = StreamView::new(Rect::new(0, 0, 10, 0));
         v.push_line(&line("hello"));
         let mut terminal = fake_terminal(20, 10);
-        v.draw(&mut terminal);
+        terminal.draw_view(&mut v);
         for y in 0..10 {
             for x in 0..20 {
                 assert_eq!(

@@ -9,9 +9,9 @@ use turbo_vision::core::draw::DrawBuffer;
 use turbo_vision::core::event::Event;
 use turbo_vision::core::geometry::Rect;
 use turbo_vision::core::palette::{Attr, Palette, TvColor, colors};
-use turbo_vision::core::state::{GF_GROW_HI_X, GF_GROW_HI_Y, GrowFlags, StateFlags};
+use turbo_vision::core::state::Grow;
 use turbo_vision::terminal::Terminal;
-use turbo_vision::views::view::{View, write_line_to_terminal};
+use turbo_vision::views::view::{View, ViewCore, write_line_to_terminal};
 
 /// "TDK" as a 1-bit bitmap, `#` = ink: Arial Black rasterised to 116 x 36
 /// pixels. Two bitmap pixels per cell in each direction: the renderer packs a
@@ -75,32 +75,22 @@ const LOGO_ATTR: Attr = Attr::new(TvColor::Rgb { r: 0, g: 0, b: 96 }, TvColor::D
 ///
 /// One thing must never happen: Turbo Vision's own `CM_NEXT` cycles windows
 /// by sending the top one *to index 1*, i.e. underneath this view, which
-/// would hide it behind the wallpaper. That is why the app's Window > Next is
+/// would hide it behind the wallpaper, and `CM_PREV` raises index 1, i.e.
+/// this view, over every window. That is why the app's Window > Next is
 /// `cmd::CM_NEXT_WINDOW`, an id the desktop does not know, handled with
 /// `Desktop::bring_to_front`. That call only ever moves windows *up*.
+#[derive(Debug)]
 pub struct Logo {
-    bounds: Rect,
-    state: StateFlags,
-    palette_chain: Option<turbo_vision::core::palette_chain::PaletteChainNode>,
-}
-
-impl std::fmt::Debug for Logo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Logo")
-            .field("bounds", &self.bounds)
-            .finish_non_exhaustive()
-    }
+    core: ViewCore,
 }
 
 impl Logo {
     /// A logo view covering `bounds` (desktop-relative: pass `0,0,w,h`).
     #[must_use]
     pub fn new(bounds: Rect) -> Self {
-        Self {
-            bounds,
-            state: 0,
-            palette_chain: None,
-        }
+        let mut core = ViewCore::new(bounds);
+        core.grow_mode = Grow::HI_X | Grow::HI_Y;
+        Self { core }
     }
 
     /// Size of the letter block, in cells: `(width, height)`.
@@ -153,53 +143,35 @@ impl Logo {
 }
 
 impl View for Logo {
-    fn bounds(&self) -> Rect {
-        self.bounds
+    fn core(&self) -> &ViewCore {
+        &self.core
     }
 
-    fn set_bounds(&mut self, bounds: Rect) {
-        self.bounds = bounds;
+    fn core_mut(&mut self) -> &mut ViewCore {
+        &mut self.core
     }
 
-    fn state(&self) -> StateFlags {
-        self.state
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 
-    fn set_state(&mut self, state: StateFlags) {
-        self.state = state;
-    }
-
-    fn grow_mode(&self) -> GrowFlags {
-        GF_GROW_HI_X | GF_GROW_HI_Y
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
     }
 
     fn draw(&mut self, terminal: &mut Terminal) {
-        let width = usize::try_from(self.bounds.width_clamped()).unwrap_or(0);
-        let height = usize::try_from(self.bounds.height()).unwrap_or(0);
+        let extent = self.extent();
+        let width = usize::try_from(extent.width_clamped()).unwrap_or(0);
+        let height = usize::try_from(extent.height()).unwrap_or(0);
         for row in 0..height {
             let mut buf = DrawBuffer::new(width);
             Self::render_row(width, height, row, &mut buf);
-            write_line_to_terminal(
-                terminal,
-                self.bounds.a.x,
-                self.bounds.a.y + i16::try_from(row).unwrap_or(i16::MAX),
-                &buf,
-            );
+            let y = i16::try_from(row).unwrap_or(i16::MAX);
+            write_line_to_terminal(terminal, 0, y, &buf);
         }
     }
 
     fn handle_event(&mut self, _event: &mut Event) {}
-
-    fn set_palette_chain(
-        &mut self,
-        node: Option<turbo_vision::core::palette_chain::PaletteChainNode>,
-    ) {
-        self.palette_chain = node;
-    }
-
-    fn get_palette_chain(&self) -> Option<&turbo_vision::core::palette_chain::PaletteChainNode> {
-        self.palette_chain.as_ref()
-    }
 
     fn get_palette(&self) -> Option<Palette> {
         None

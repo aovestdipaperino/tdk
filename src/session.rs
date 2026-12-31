@@ -8,10 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use trace_stream::render::RenderOptions;
-use turbo_vision::core::event::Event;
-use turbo_vision::core::geometry::Rect;
-use turbo_vision::terminal::Terminal;
-use turbo_vision::views::view::View;
+use turbo_vision::views::shared::Shared;
 
 use crate::pipeline::Pipeline;
 use crate::proto::StreamKind;
@@ -22,40 +19,9 @@ use crate::tracefmt::TraceRenderer;
 /// A `StreamView` addressable from both the desktop and the event pump.
 pub type SharedView = Rc<RefCell<StreamView>>;
 
-/// Forwards `View` calls into a shared `StreamView`.
-#[derive(Debug)]
-pub struct SharedStreamView(pub SharedView);
-
-impl View for SharedStreamView {
-    fn bounds(&self) -> Rect {
-        self.0.borrow().bounds()
-    }
-    fn set_bounds(&mut self, bounds: Rect) {
-        self.0.borrow_mut().set_bounds(bounds);
-    }
-    fn draw(&mut self, terminal: &mut Terminal) {
-        self.0.borrow_mut().draw(terminal);
-    }
-    fn handle_event(&mut self, event: &mut Event) {
-        self.0.borrow_mut().handle_event(event);
-    }
-    fn can_focus(&self) -> bool {
-        true
-    }
-    // A view that does not delegate these inherits `View`'s fixed default, so
-    // the desktop's resize cascade reaches the window, asks this child whether
-    // it grows, is told no, and leaves it at the old width. The window frame
-    // then resizes around a view still wrapped for the old geometry.
-    fn grow_mode(&self) -> turbo_vision::core::state::GrowFlags {
-        self.0.borrow().grow_mode()
-    }
-    fn set_grow_mode(&mut self, grow_mode: turbo_vision::core::state::GrowFlags) {
-        self.0.borrow_mut().set_grow_mode(grow_mode);
-    }
-    fn get_palette(&self) -> Option<turbo_vision::core::palette::Palette> {
-        None
-    }
-}
+/// The desktop's handle on a [`SharedView`]: forwards every `View` call, the
+/// grow mode included, so a terminal resize reaches the scrollback.
+pub type SharedStreamView = Shared<StreamView>;
 
 /// A session's renderer: which one it holds depends on its [`StreamKind`].
 /// A trace session has no [`Pipeline`] -- that pipeline is the markdown/DSML
@@ -281,6 +247,7 @@ impl Sessions {
 mod tests {
     use super::*;
     use trace_stream::render::RenderOptions;
+    use turbo_vision::core::geometry::Rect;
 
     fn opts() -> RenderOptions {
         RenderOptions {
