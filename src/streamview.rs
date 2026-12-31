@@ -15,6 +15,8 @@ use turbo_vision::core::state::Grow;
 use turbo_vision::terminal::Terminal;
 use turbo_vision::views::view::{View, ViewCore, write_line_to_terminal};
 
+use crate::theme;
+
 /// A caret position in the wrapped scrollback: an absolute display-row index
 /// (into `iter_rows()`, so it survives scrolling) and a column, where the
 /// column is a cell index in that row (`draw` maps cell index 1:1 to screen
@@ -580,8 +582,7 @@ impl StreamView {
         if self.core.bounds.width() <= 0 {
             return;
         }
-        let track_attr = Attr::new(TvColor::DarkGray, self.fill.bg);
-        let thumb_attr = Attr::new(TvColor::LightGray, self.fill.bg);
+        let (track_attr, thumb_attr) = (theme::SCROLL_TRACK, theme::SCROLL_THUMB);
         let page = self.page();
         let thumb = self.thumb();
         let track_start = self.track_start();
@@ -850,6 +851,7 @@ impl View for StreamView {
         if self.core.bounds.height() <= 0 {
             return;
         }
+        let fill = theme::stream_attr(self.fill);
         let width = self.width();
         let page = self.page();
         let rows: Vec<&Vec<Cell>> = self.iter_rows().skip(self.top).take(page).collect();
@@ -857,15 +859,16 @@ impl View for StreamView {
         for row in 0..page {
             let mut buf = DrawBuffer::new(width);
             for i in 0..width {
-                buf.put_char(i, ' ', self.fill);
+                buf.put_char(i, ' ', fill);
             }
             if let Some(line) = rows.get(row) {
                 let abs_row = self.top + row;
                 for (i, cell) in line.iter().take(width).enumerate() {
+                    let attr = theme::stream_attr(cell.attr);
                     let attr = if self.is_selected(abs_row, i) {
-                        reverse(cell.attr)
+                        reverse(attr)
                     } else {
-                        cell.attr
+                        attr
                     };
                     buf.put_char(i, cell.ch, attr);
                 }

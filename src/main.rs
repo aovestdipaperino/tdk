@@ -15,6 +15,7 @@ use tdk::proto::{PROTOCOL_VERSION, StreamKind};
 use tdk::registry::{Server, ServerEvent, SessionId};
 use tdk::session::{Sessions, SharedStreamView, SharedView, format_title};
 use tdk::streamview::StreamView;
+use tdk::theme;
 use trace_stream::render::RenderOptions;
 use turbo_vision::app::Application;
 use turbo_vision::core::command::{
@@ -168,6 +169,7 @@ fn main() -> turbo_vision::core::error::Result<()> {
     set_terminal_title("TDK");
 
     let mut app = Application::new()?;
+    app.set_colors(Some(theme::app_colors()));
     let (width, height) = app.terminal.size();
     app.set_menu_bar(build_menu_bar(width));
     app.set_status_line(build_status_line(width, height, 0));
@@ -780,7 +782,6 @@ impl Console {
                     .bounds(window_bounds)
                     .title(title)
                     .build();
-                apply_session_window_palette(&mut window);
                 drop_window_shadow(&mut window);
                 add_stream_view(&mut window, view);
                 let view_id = app.desktop.add(window);
@@ -913,7 +914,6 @@ impl Console {
             .bounds(window_bounds)
             .title(title)
             .build();
-        apply_session_window_palette(&mut window);
         drop_window_shadow(&mut window);
         add_stream_view(&mut window, view);
         let view_id = app.desktop.add(window);
@@ -995,26 +995,6 @@ fn session_view_bounds(window_bounds: Rect) -> Rect {
 fn add_stream_view(window: &mut Window, view: SharedView) {
     window.group_mut().set_child_overhang(Point::new(1, 0));
     window.add(SharedStreamView::new(view));
-}
-
-/// Points a session window's palette at the app palette's "Black Window"
-/// region (`CP_APP_COLOR` entries 97-104) instead of the default Blue
-/// window colors, per the user's request for a black background.
-///
-/// Only the 8 window-palette entries (frame passive/active/icon, scrollbar
-/// page/arrows, normal/selected text, reserved) are overridden — matching
-/// `CP_BLUE_WINDOW`'s own first 8 entries and the `LogWindowBuilder`
-/// precedent in `log_window.rs`. `Palette::get` returns the error color 0
-/// (not a panic or garbage read) for any index beyond the slice's length,
-/// so the 11 trailing syntax-highlighting entries (9-19) that `CP_BLUE_WINDOW`
-/// carries are simply left unmapped here; `StreamView` paints its own
-/// `Cell`s with explicit `Attr`s from the ANSI parser, so those entries are
-/// never consulted for the stream text, and only the frame/scrollbar read
-/// the 8 entries we do provide. Frame passive/active (entries 1-2, mapped
-/// to app colors 97-98) keep the same layout as the Blue palette's own
-/// frame entries, so the title stays legible focused and unfocused.
-fn apply_session_window_palette(window: &mut Window) {
-    window.set_custom_palette(vec![97, 98, 99, 100, 101, 102, 103, 104]);
 }
 
 /// A plain menu item; `key` is its hotkey, or 0 for none.
@@ -1543,6 +1523,7 @@ mod session_window_tests {
     use super::title_render_tests::NullBackend;
     use super::*;
     use turbo_vision::core::event::{KB_SHIFT_F6, MB_LEFT_BUTTON};
+    use turbo_vision::core::palette::TvColor;
     use turbo_vision::terminal::Terminal;
 
     /// An 80x25 console with menu, status line, logo and one session window
@@ -1550,6 +1531,7 @@ mod session_window_tests {
     fn app_with_session() -> (Application, Console) {
         let terminal = Terminal::with_backend(Box::new(NullBackend)).unwrap();
         let mut app = Application::with_terminal(terminal);
+        app.set_colors(Some(theme::app_colors()));
         app.set_menu_bar(build_menu_bar(80));
         app.set_status_line(build_status_line(80, 25, 0));
         let desk = app.desktop.extent();
@@ -1608,6 +1590,22 @@ mod session_window_tests {
             .map(|c| c.ch)
             .collect();
         assert!(row.starts_with("line "), "{row:?}");
+    }
+
+    /// Frame, text, blank cells and scrollbar all sit on the same sheet, and
+    /// nothing on screen is left on the old black ground.
+    #[test]
+    fn a_session_window_is_one_sheet_of_paper() {
+        let (app, _console) = app_with_session();
+        let sheet = app.terminal.buffer()[1][0].attr.bg;
+        for row in &app.terminal.buffer()[1..24] {
+            assert!(row.iter().all(|c| c.attr.bg == sheet));
+        }
+        for row in [0, 24] {
+            for cell in &app.terminal.buffer()[row] {
+                assert!(matches!(cell.attr.bg, TvColor::Rgb { .. }), "{cell:?}");
+            }
+        }
     }
 
     #[test]

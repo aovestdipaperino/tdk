@@ -1,17 +1,20 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! The desktop wallpaper: Turbo Vision's `░` pattern with a big navy "TDK"
+//! The desktop wallpaper: Turbo Vision's `░` pattern in the theme's
+//! colours, with a big navy "TDK"
 //! in the middle, drawn with quadrant blocks at twice the cell resolution. Modelled on the library's `desktop_logo` example, which adds a
 //! logo view as the first desktop child on top of the stock background.
 
 use turbo_vision::core::draw::DrawBuffer;
 use turbo_vision::core::event::Event;
 use turbo_vision::core::geometry::Rect;
-use turbo_vision::core::palette::{Attr, Palette, TvColor, colors};
+use turbo_vision::core::palette::{Attr, Palette, TvColor};
 use turbo_vision::core::state::Grow;
 use turbo_vision::terminal::Terminal;
 use turbo_vision::views::view::{View, ViewCore, write_line_to_terminal};
+
+use crate::theme;
 
 /// "TDK" as a 1-bit bitmap, `#` = ink: Arial Black rasterised to 116 x 36
 /// pixels. Two bitmap pixels per cell in each direction: the renderer packs a
@@ -63,8 +66,8 @@ const QUADRANTS: [char; 16] = [
     ' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█',
 ];
 
-/// Colour of the letters over the desktop's dark grey.
-const LOGO_ATTR: Attr = Attr::new(TvColor::Rgb { r: 0, g: 0, b: 96 }, TvColor::DarkGray);
+/// Colour of the letters: navy ink over the desktop's ground.
+const LOGO_ATTR: Attr = Attr::new(TvColor::Rgb { r: 0, g: 0, b: 96 }, theme::DESKTOP.bg);
 
 /// A full-desktop view: the stock `░` wallpaper with the logo centred on it.
 ///
@@ -118,7 +121,7 @@ impl Logo {
     /// matching slice of the letters if `row` falls inside the centred block.
     /// Pure, so a test can check the placement without a terminal.
     pub fn render_row(width: usize, height: usize, row: usize, buf: &mut DrawBuffer) {
-        buf.move_char(0, '░', colors::DESKTOP, width);
+        buf.move_char(0, '░', theme::DESKTOP, width);
         let (lw, lh) = Self::letters_size();
         if lw > width || lh > height {
             return;
